@@ -1268,6 +1268,13 @@ def _get_model_hints(
     level: int = 0,
     subclass_collection: set[type[models.Model]] | None = None,
 ) -> OptimizerStore | None:
+    # A link knows its type as it was declared. This schema can have extended it.
+    schema_definition = schema.get_type_by_name(
+        schema.config.name_converter.from_type(object_definition)
+    )
+    if isinstance(schema_definition, StrawberryObjectDefinition):
+        object_definition = schema_definition
+
     cache = cache or {}
 
     # In case this is a relay field, the selected fields are inside edges -> node selection

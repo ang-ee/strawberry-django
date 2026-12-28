@@ -3856,3 +3856,42 @@ def test_method_resolver_without_relation_hint_does_not_descend(db):
     sqls = [q["sql"] for q in ctx.captured_queries]
     assert sqls, sqls
     assert "projects_milestone" not in sqls[0], sqls[0]
+
+
+@pytest.mark.django_db
+def test_annotated_field_of_a_type_extension():
+    from django.db.models.functions import Upper
+
+    @strawberry_django.type(Project, name="Project")
+    class PlainProject:
+        name: strawberry.auto
+
+    @strawberry_django.type(Project, name="Project", extend=True)
+    class ProjectExtension:
+        name_upper: str = strawberry_django.field(annotate=Upper("name"))
+
+    @strawberry_django.type(Milestone, name="Milestone")
+    class PlainMilestone:
+        project: PlainProject
+
+    @strawberry.type
+    class Query:
+        projects: list[PlainProject] = strawberry_django.field()
+        milestones: list[PlainMilestone] = strawberry_django.field()
+
+    schema = strawberry.Schema(
+        query=Query, types=[ProjectExtension], extensions=[DjangoOptimizerExtension]
+    )
+    if "extend type Project" in str(schema) or "nameUpper" not in str(schema):
+        pytest.skip("this Strawberry version doesn't support type extensions")
+
+    for _ in range(3):
+        MilestoneFactory.create(project=ProjectFactory.create(name="project"))
+
+    with assert_num_queries(1):
+        result = schema.execute_sync("{ projects { nameUpper } }")
+    assert result.data == {"projects": [{"nameUpper": "PROJECT"}] * 3}
+
+    with assert_num_queries(2):
+        result = schema.execute_sync("{ milestones { project { nameUpper } } }")
+    assert result.data == {"milestones": [{"project": {"nameUpper": "PROJECT"}}] * 3}
