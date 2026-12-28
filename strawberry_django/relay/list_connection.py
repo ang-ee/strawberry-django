@@ -7,17 +7,15 @@ import strawberry
 from django.db import models
 from strawberry import Info, relay
 from strawberry.relay.types import NodeIterableType
-from strawberry.types import get_object_definition
-from strawberry.types.base import StrawberryContainer
 from strawberry.types.nodes import InlineFragment, Selection
 from strawberry.utils.await_maybe import AwaitableOrValue
 from strawberry.utils.inspect import in_async_context
 from typing_extensions import Self, deprecated
 
-from strawberry_django.pagination import get_total_count
+from strawberry_django.pagination import get_cached_total_count, get_total_count
 from strawberry_django.queryset import get_queryset_config
+from strawberry_django.relay.utils import resolve_edge_class
 from strawberry_django.resolvers import django_resolver
-from strawberry_django.utils.typing import unwrap_type
 
 
 def _should_optimize_total_count(info: Info) -> bool:
@@ -60,17 +58,22 @@ class DjangoListConnection(relay.ListConnection[relay.NodeType]):
     nodes: strawberry.Private[NodeIterableType[relay.NodeType] | None] = None
 
     @strawberry.field(description="Total quantity of existing nodes.")
-    @django_resolver
     def total_count(self) -> int | None:
         assert self.nodes is not None
 
-        try:
-            return self.edges[0].node._strawberry_total_count  # type: ignore
-        except (IndexError, AttributeError):
-            pass
+        if not (isinstance(self.nodes, models.QuerySet) and self.nodes.query.distinct):
+            try:
+                return self.edges[0].node._strawberry_total_count  # type: ignore
+            except (IndexError, AttributeError):
+                pass
 
         if isinstance(self.nodes, models.QuerySet):
-            return get_total_count(self.nodes)
+            total_count = get_cached_total_count(self.nodes)
+            if total_count is None:
+                # Getting the count requires a query; django_resolver defers
+                # it to a thread when running in an async context.
+                total_count = cast("int", django_resolver(get_total_count)(self.nodes))
+            return total_count
 
         return len(self.nodes) if isinstance(self.nodes, Sized) else None
 
@@ -126,7 +129,7 @@ class DjangoListConnection(relay.ListConnection[relay.NodeType]):
                         **kwargs,
                     )
 
-                if _should_optimize_total_count(info):
+                if _should_optimize_total_count(info) and not nodes.query.distinct:
                     nodes = nodes.annotate(
                         _strawberry_total_count=models.Window(
                             expression=models.Count(1), partition_by=None
@@ -176,16 +179,7 @@ class DjangoListConnection(relay.ListConnection[relay.NodeType]):
         fallback to the queryset resolution.
         """
         result = nodes._result_cache  # type: ignore
-
-        type_def = get_object_definition(cls, strict=True)
-        field_def = type_def.get_field("edges")
-        assert field_def
-
-        field = field_def.resolve_type(type_definition=type_def)
-        while isinstance(field, StrawberryContainer):
-            field = field.of_type
-
-        edge_class = cast("relay.Edge[relay.NodeType]", field)
+        edge_class = resolve_edge_class(cls)
 
         edges: list[relay.Edge] = [
             edge_class.resolve_edge(
@@ -229,14 +223,7 @@ class DjangoListConnection(relay.ListConnection[relay.NodeType]):
         amount is used instead of `before=None`.
         """
         assert isinstance(nodes, models.QuerySet)
-
-        type_def = get_object_definition(cls)
-        assert type_def
-        field_def = type_def.get_field("edges")
-        assert field_def
-        field = field_def.resolve_type(type_definition=type_def)
-        field = unwrap_type(field)
-        edge_class = cast("relay.Edge[relay.NodeType]", field)
+        edge_class = resolve_edge_class(cls)
 
         if in_async_context():
 

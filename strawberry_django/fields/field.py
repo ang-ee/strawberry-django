@@ -42,6 +42,7 @@ from strawberry.types.field import _RESOLVER_TYPE  # ruff: ignore[import-private
 from strawberry.types.fields.resolver import StrawberryResolver
 from strawberry.types.info import Info
 from strawberry.utils.await_maybe import await_maybe
+from strawberry.utils.inspect import in_async_context
 
 from strawberry_django import optimizer
 from strawberry_django.arguments import argument
@@ -64,7 +65,6 @@ from strawberry_django.permissions import filter_with_perms
 from strawberry_django.queryset import run_type_get_queryset
 from strawberry_django.relay import resolve_model_nodes
 from strawberry_django.resolvers import (
-    default_qs_hook,
     django_getattr,
     django_resolver,
     resolve_base_manager,
@@ -76,7 +76,10 @@ if TYPE_CHECKING:
 
     from graphql.pyutils import AwaitableOrValue
     from strawberry import BasePermission
-    from strawberry.extensions.field_extension import SyncExtensionResolver
+    from strawberry.extensions.field_extension import (
+        AsyncExtensionResolver,
+        SyncExtensionResolver,
+    )
     from strawberry.relay.types import NodeIterableType
     from strawberry.types.arguments import StrawberryArgument
     from strawberry.types.base import WithStrawberryObjectDefinition
@@ -93,6 +96,11 @@ if TYPE_CHECKING:
 
 
 _T = TypeVar("_T")
+
+_QUERYSET_WITH_RESOLVER_ERROR = (
+    "A field cannot have both a `queryset` and a resolver. Return the queryset "
+    "from the resolver instead."
+)
 
 
 class StrawberryDjangoField(
@@ -129,20 +137,29 @@ class StrawberryDjangoField(
         prefetch_related: TypeOrSequence[PrefetchType] | None = None,
         annotate: TypeOrMapping[AnnotateType] | None = None,
         disable_optimization: bool = False,
+        queryset: models.QuerySet | None = None,
         **kwargs,
     ):
         self.disable_optimization = disable_optimization
+        self.queryset = queryset
         self.store = OptimizerStore.with_hints(
             only=only,
             select_related=select_related,
             prefetch_related=prefetch_related,
             annotate=annotate,
         )
-        # FIXME: Probably remove this when depending on graphql-core 3.3.0+
-        self.disable_fetch_list_results: bool = False
         self._cached_arguments: list[StrawberryArgument] | None = None
 
         super().__init__(*args, **kwargs)
+
+        if queryset is not None and self.base_resolver is not None:
+            raise TypeError(_QUERYSET_WITH_RESOLVER_ERROR)
+
+    def __call__(self, resolver: _RESOLVER_TYPE) -> Self:
+        if self.queryset is not None:
+            raise TypeError(_QUERYSET_WITH_RESOLVER_ERROR)
+
+        return super().__call__(resolver)
 
     @property
     def arguments(self) -> list[StrawberryArgument]:
@@ -159,6 +176,7 @@ class StrawberryDjangoField(
     def __copy__(self) -> Self:
         new_field = super().__copy__()
         new_field.disable_optimization = self.disable_optimization
+        new_field.queryset = self.queryset
         new_field.store = self.store.copy()
         new_field._cached_arguments = None
         return new_field
@@ -223,6 +241,12 @@ class StrawberryDjangoField(
             assert info
             result = self.resolver(source, info, args, resolver_kwargs)
             is_awaitable = inspect.isawaitable(result)
+        elif self.queryset is not None:
+            # A configured queryset is used whatever the source is, as custom
+            # root values (e.g. from `get_root_value`) are not model instances.
+            # `all()` returns a fresh copy, so the results cached by a
+            # previous request are never reused
+            result = self.queryset.all()
         elif source is None:
             model = self.django_model
             assert model is not None
@@ -289,9 +313,11 @@ class StrawberryDjangoField(
                     if "info" not in kwargs:
                         kwargs["info"] = info
 
-                    resolved = await sync_to_async(self.get_queryset_hook(**kwargs))(
-                        resolved
-                    )
+                    qs_hook = self.get_queryset_hook(**kwargs)
+                    if self._can_run_qs_hook_inline(resolved):
+                        resolved = qs_hook(resolved)
+                    else:
+                        resolved = await sync_to_async(qs_hook)(resolved)
 
                 return resolved
 
@@ -304,10 +330,14 @@ class StrawberryDjangoField(
             if "info" not in kwargs:
                 kwargs["info"] = info
 
-            result = django_resolver(
-                self.get_queryset_hook(**kwargs),
-                qs_hook=lambda qs: qs,
-            )(result)
+            qs_hook = self.get_queryset_hook(**kwargs)
+            if self._can_run_qs_hook_inline(result):
+                result = qs_hook(result)
+            else:
+                result = django_resolver(
+                    qs_hook,
+                    qs_hook=lambda qs: qs,
+                )(result)
 
         return result
 
@@ -321,9 +351,10 @@ class StrawberryDjangoField(
 
             def qs_hook(qs: models.QuerySet):  # type: ignore
                 qs = self.get_queryset(qs, info, **kwargs)
-                if not self.disable_fetch_list_results:
-                    qs = default_qs_hook(qs)
-                return qs
+                # graphql-core iterates a QuerySet with `async for`, and
+                # `QuerySet.__aiter__` hops to a thread even when results are cached
+                result_cache = qs._result_cache  # type: ignore
+                return result_cache if result_cache is not None else qs
 
         elif self.is_optional:
 
@@ -378,6 +409,38 @@ class StrawberryDjangoField(
             queryset = ext.optimize(queryset, info=info)
 
         return queryset
+
+    def _can_run_qs_hook_inline(self, queryset: models.QuerySet) -> bool:
+        """Whether the queryset hook can run without touching the database.
+
+        Only hooks made purely of library code known to do in-memory work may
+        skip the sync_to_async thread hop and run on the event loop:
+
+        - Only the library's own `get_queryset` is guaranteed to short-circuit
+          for prefetch-optimized querysets before any user code (the type's
+          `get_queryset`, permissions, filters, ordering, pagination) runs. A
+          subclass override may hit the database, so it keeps its thread.
+        - The optional-object hook branch (see `get_queryset_hook`) resolves
+          via `QuerySet.first()`, which clones the queryset - dropping its
+          result cache - when it has no explicit ordering, and may therefore
+          still run a query.
+        - A queryset's `_result_cache` is either `None` or the fully evaluated
+          row list (Django populates it atomically in `_fetch_all`), so a
+          non-None cache on a prefetch-optimized queryset means every row is
+          already in memory.
+        """
+        if type(self).get_queryset is not StrawberryDjangoField.get_queryset:
+            return False
+
+        if self.is_optional and not (
+            self.is_connection or self.is_paginated or self.is_list
+        ):
+            return False
+
+        return (
+            queryset._result_cache is not None  # type: ignore
+            and is_optimized_by_prefetching(queryset)
+        )
 
 
 def _get_field_arguments_for_extensions(
@@ -448,9 +511,19 @@ class StrawberryDjangoConnectionExtension(relay.ConnectionExtension):
 
                 django_type = field.django_type
 
-                if root is not None:
+                if field.queryset is not None:
+                    # A configured queryset is used whatever the root is. The
+                    # type's `get_queryset`, permissions, filters, ordering and
+                    # the optimizer are applied to it by `get_queryset_hook`.
+                    # `all()` doesn't evaluate it, so this is safe to run on the
+                    # event loop.
+                    retval = field.queryset.all()
+                elif root is not None:
                     # If this is a nested field, call get_result instead because we want
-                    # to retrieve the queryset from its RelatedManager
+                    # to retrieve the queryset from its RelatedManager. Accessing the
+                    # manager and calling `.all()` builds the queryset without
+                    # evaluating it (for prefetched relations it returns the cached
+                    # queryset), so this is safe to run on the event loop.
                     retval = cast(
                         "models.QuerySet",
                         getattr(root, field.django_name or field.python_name).all(),
@@ -464,15 +537,28 @@ class StrawberryDjangoConnectionExtension(relay.ConnectionExtension):
                             " each of those",
                         )
 
-                    retval = resolve_model_nodes(
-                        django_type,
-                        info=info,
-                        required=True,
-                    )
+                    # resolve_model_nodes may run user-defined `get_queryset`,
+                    # which is allowed to touch the database - keep it out of
+                    # the event loop.
+                    if in_async_context():
+                        retval = sync_to_async(resolve_model_nodes)(
+                            django_type,
+                            info=info,
+                            required=True,
+                        )
+                    else:
+                        retval = resolve_model_nodes(
+                            django_type,
+                            info=info,
+                            required=True,
+                        )
 
                 return cast("Iterable[Any]", retval)
 
             default_resolver.can_optimize = True  # type: ignore
+            # The resolver never runs a query itself (see the comments above),
+            # so it doesn't need the sync_to_async wrapping in async contexts.
+            default_resolver.is_async_safe = True  # type: ignore
 
             field.base_resolver = StrawberryResolver(default_resolver)
 
@@ -569,13 +655,12 @@ class StrawberryOffsetPaginatedExtension(FieldExtension):
         **kwargs: Any,
     ) -> Any:
         assert self.paginated_type is not None
-        forwarded_kwargs = dict(kwargs)
-        if "pagination" not in forwarded_kwargs:
-            forwarded_kwargs["pagination"] = pagination
-        if "order" not in forwarded_kwargs:
-            forwarded_kwargs["order"] = order
-        if "filters" not in forwarded_kwargs:
-            forwarded_kwargs["filters"] = filters
+        forwarded_kwargs = self._get_forwarded_kwargs(
+            pagination=pagination,
+            order=order,
+            filters=filters,
+            **kwargs,
+        )
         # `filters`/`order`/`pagination` are forwarded to the inner resolver (above)
         # so field extensions and custom resolvers can access them (see #853/#854).
         # The inner resolver already applies them via ``get_queryset_hook`` ->
@@ -618,6 +703,53 @@ class StrawberryOffsetPaginatedExtension(FieldExtension):
             pagination=pagination,
             **kwargs,
         )
+
+    async def resolve_async(
+        self,
+        next_: AsyncExtensionResolver,
+        source: Any,
+        info: Info,
+        *,
+        pagination: OffsetPaginationInput | None = None,
+        order: WithStrawberryObjectDefinition | None = None,
+        filters: WithStrawberryObjectDefinition | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        # Used when the field is async, e.g. when an async-only extension such
+        # as a permission with an async `has_permission` is applied to it.
+        assert self.paginated_type is not None
+        forwarded_kwargs = self._get_forwarded_kwargs(
+            pagination=pagination,
+            order=order,
+            filters=filters,
+            **kwargs,
+        )
+        queryset = await await_maybe(next_(source, info, **forwarded_kwargs))
+        return await await_maybe(
+            self.paginated_type.resolve_paginated(
+                queryset,
+                info=info,
+                pagination=pagination,
+                **kwargs,
+            )
+        )
+
+    @staticmethod
+    def _get_forwarded_kwargs(
+        *,
+        pagination: OffsetPaginationInput | None,
+        order: WithStrawberryObjectDefinition | None,
+        filters: WithStrawberryObjectDefinition | None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        forwarded_kwargs = dict(kwargs)
+        if "pagination" not in forwarded_kwargs:
+            forwarded_kwargs["pagination"] = pagination
+        if "order" not in forwarded_kwargs:
+            forwarded_kwargs["order"] = order
+        if "filters" not in forwarded_kwargs:
+            forwarded_kwargs["filters"] = filters
+        return forwarded_kwargs
 
 
 @overload
@@ -676,6 +808,7 @@ def field(
     prefetch_related: TypeOrSequence[PrefetchType] | None = None,
     annotate: TypeOrMapping[AnnotateType] | None = None,
     disable_optimization: bool = False,
+    queryset: models.QuerySet | None = None,
 ) -> Any: ...
 
 
@@ -733,6 +866,7 @@ def field(
     prefetch_related: TypeOrSequence[PrefetchType] | None = None,
     annotate: TypeOrMapping[AnnotateType] | None = None,
     disable_optimization: bool = False,
+    queryset: models.QuerySet | None = None,
     # This init parameter is used by pyright to determine whether this field
     # is added in the constructor or not. It is not used to change
     # any behavior at the moment.
@@ -776,6 +910,7 @@ def field(
         prefetch_related=prefetch_related,
         annotate=annotate,
         disable_optimization=disable_optimization,
+        queryset=queryset,
     )
 
     if order:
@@ -881,6 +1016,7 @@ def connection(
     prefetch_related: TypeOrSequence[PrefetchType] | None = None,
     annotate: TypeOrMapping[AnnotateType] | None = None,
     disable_optimization: bool = False,
+    queryset: models.QuerySet | None = None,
 ) -> Any: ...
 
 
@@ -939,6 +1075,7 @@ def connection(
     prefetch_related: TypeOrSequence[PrefetchType] | None = None,
     annotate: TypeOrMapping[AnnotateType] | None = None,
     disable_optimization: bool = False,
+    queryset: models.QuerySet | None = None,
     # This init parameter is used by pyright to determine whether this field
     # is added in the constructor or not. It is not used to change
     # any behavior at the moment.
@@ -1029,6 +1166,7 @@ def connection(
         prefetch_related=prefetch_related,
         annotate=annotate,
         disable_optimization=disable_optimization,
+        queryset=queryset,
     )
 
     if resolver:
@@ -1069,6 +1207,7 @@ def offset_paginated(
     prefetch_related: TypeOrSequence[PrefetchType] | None = None,
     annotate: TypeOrMapping[AnnotateType] | None = None,
     disable_optimization: bool = False,
+    queryset: models.QuerySet | None = None,
 ) -> Any: ...
 
 
@@ -1125,6 +1264,7 @@ def offset_paginated(
     prefetch_related: TypeOrSequence[PrefetchType] | None = None,
     annotate: TypeOrMapping[AnnotateType] | None = None,
     disable_optimization: bool = False,
+    queryset: models.QuerySet | None = None,
     # This init parameter is used by pyright to determine whether this field
     # is added in the constructor or not. It is not used to change
     # any behavior at the moment.
@@ -1212,6 +1352,7 @@ def offset_paginated(
         prefetch_related=prefetch_related,
         annotate=annotate,
         disable_optimization=disable_optimization,
+        queryset=queryset,
     )
 
     if resolver:

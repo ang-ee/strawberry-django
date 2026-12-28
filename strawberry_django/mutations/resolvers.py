@@ -122,7 +122,7 @@ def _parse_data(
                 if v.pk in {None, UNSET}:
                     related_field = cast("Field", get_model_fields(model).get(k))
                     related_model = related_field.related_model
-                    v = create(  # ruff: ignore[redefined-loop-name]
+                    v = create(  # ruff: ignore[redefined-for-or-with-target]
                         info,
                         cast("type[Model]", related_model),
                         v.data or {},
@@ -131,11 +131,11 @@ def _parse_data(
                         exclude_m2m=[related_field.name],
                     )
                 elif isinstance(v.pk, models.Model) and v.data:
-                    v = update(  # ruff: ignore[redefined-loop-name]
+                    v = update(  # ruff: ignore[redefined-for-or-with-target]
                         info, v.pk, v.data, key_attr=key_attr, full_clean=full_clean
                     )
                 else:
-                    v = v.pk  # ruff: ignore[redefined-loop-name]
+                    v = v.pk  # ruff: ignore[redefined-for-or-with-target]
 
             if k == "through_defaults" or not obj or getattr(obj, k) != v:
                 parsed_data[k] = v
@@ -307,7 +307,7 @@ def prepare_create_update(
                 # input, but `FileField.save_form_data` ignores None values. In that
                 # case we manually pass False which clears the file
                 # (but only if the instance is already saved and we are updating it)
-                value = False  # ruff: ignore[redefined-loop-name]
+                value = False  # ruff: ignore[redefined-for-or-with-target]
         elif isinstance(field, (ManyToManyField, ForeignObjectRel)):
             if name in exclude_m2m:
                 continue
@@ -319,7 +319,7 @@ def prepare_create_update(
             # We are using str here because strawberry.ID can't be used for isinstance
             (ParsedObject, str),
         ):
-            value, value_data = _parse_data(  # ruff: ignore[redefined-loop-name]
+            value, value_data = _parse_data(  # ruff: ignore[redefined-for-or-with-target]
                 info,
                 cast("type[Model]", field.related_model),
                 value,
@@ -327,11 +327,11 @@ def prepare_create_update(
                 full_clean=full_clean,
             )
             if value is None and not value_data:
-                value = None  # ruff: ignore[redefined-loop-name]
+                value = None  # ruff: ignore[redefined-for-or-with-target]
 
             # If foreign object is not found, then create it
             elif value in (None, UNSET):  # ruff: ignore[literal-membership]
-                value = create(  # ruff: ignore[redefined-loop-name]
+                value = create(  # ruff: ignore[redefined-for-or-with-target]
                     info,
                     field.related_model,
                     value_data,
@@ -709,26 +709,34 @@ def update_m2m(
                 if hasattr(manager, "through"):
                     manager = cast("ManyToManyRelatedManager", manager)
                     intermediate_model = manager.through
-                    try:
-                        im = intermediate_model._default_manager.get(
-                            **{
-                                manager.source_field_name: instance,  # type: ignore
-                                manager.target_field_name: obj,  # type: ignore
-                            },
-                        )
-                    except intermediate_model.DoesNotExist:
-                        im = intermediate_model(
-                            **{
-                                manager.source_field_name: instance,  # type: ignore
-                                manager.target_field_name: obj,  # type: ignore
-                            },
-                        )
+                    im_kwargs = {
+                        manager.source_field_name: instance,  # type: ignore
+                        manager.target_field_name: obj,  # type: ignore
+                    }
+                    if obj in existing:
+                        # The relation already exists, only update its
+                        # intermediate row when new values were given for it
+                        if through_defaults:
+                            im = intermediate_model._default_manager.get(**im_kwargs)
+                            for k, inner_value in through_defaults.items():
+                                setattr(im, k, inner_value)
+                            if full_clean:
+                                im.full_clean(**full_clean_options)
+                            im.save()
+                    else:
+                        if full_clean:
+                            intermediate_model(
+                                **im_kwargs,
+                                **through_defaults,
+                            ).full_clean(**full_clean_options)
 
-                    for k, inner_value in through_defaults.items():
-                        setattr(im, k, inner_value)
-                    if full_clean:
-                        im.full_clean(**full_clean_options)
-                    im.save()
+                        # Add the relation through the manager instead of saving
+                        # the intermediate row directly, so that the m2m_changed
+                        # signal gets sent
+                        if through_defaults:
+                            manager.add(obj, through_defaults=through_defaults)
+                        else:
+                            to_add.append(obj)
                 elif obj not in existing:
                     to_add.append(obj)
 

@@ -1,6 +1,17 @@
 import pytest
+import strawberry
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from pytest_django import DjangoAssertNumQueries
+from strawberry import relay
 from strawberry.relay.utils import to_base64
+
+import strawberry_django
+from strawberry_django.optimizer import DjangoOptimizerExtension
+from strawberry_django.pagination import apply_window_pagination
+from strawberry_django.queryset import get_queryset_config
+from strawberry_django.relay import DjangoListConnection
+from tests import models
 
 from .schema import FruitModel, schema
 
@@ -710,19 +721,19 @@ def test_query_connection_filtering_first_with_before(query_attr: str):
         query_attr: {
             "edges": [
                 {
-                    "cursor": "YXJyYXljb25uZWN0aW9uOjI=",
+                    "cursor": to_base64("arrayconnection", "0"),
                     "node": {
-                        "id": to_base64("Fruit", 3),
+                        "id": to_base64("Fruit", 1),
                         "color": "yellow",
-                        "name": "Pineapple",
+                        "name": "Banana",
                     },
                 },
             ],
             "pageInfo": {
                 "hasNextPage": True,
-                "hasPreviousPage": True,
-                "startCursor": to_base64("arrayconnection", "2"),
-                "endCursor": to_base64("arrayconnection", "2"),
+                "hasPreviousPage": False,
+                "startCursor": to_base64("arrayconnection", "0"),
+                "endCursor": to_base64("arrayconnection", "0"),
             },
         },
     }
@@ -739,19 +750,19 @@ async def test_query_connection_filtering_first_with_before_async(query_attr: st
         query_attr: {
             "edges": [
                 {
-                    "cursor": "YXJyYXljb25uZWN0aW9uOjI=",
+                    "cursor": to_base64("arrayconnection", "0"),
                     "node": {
-                        "id": to_base64("Fruit", 3),
+                        "id": to_base64("Fruit", 1),
                         "color": "yellow",
-                        "name": "Pineapple",
+                        "name": "Banana",
                     },
                 },
             ],
             "pageInfo": {
                 "hasNextPage": True,
-                "hasPreviousPage": True,
-                "startCursor": to_base64("arrayconnection", "2"),
-                "endCursor": to_base64("arrayconnection", "2"),
+                "hasPreviousPage": False,
+                "startCursor": to_base64("arrayconnection", "0"),
+                "endCursor": to_base64("arrayconnection", "0"),
             },
         },
     }
@@ -1177,3 +1188,174 @@ def test_query_connection_total_count_sql_queries(
     assert result.data == {
         query_attr: {"totalCount": 5},
     }
+
+
+def test_nullable_connection_does_not_fetch_whole_table():
+    # Regression test: a nullable connection (e.g. wrapped in `StrawberryOptional`
+    # by a permission extension) used to fetch the entire table before the
+    # connection sliced the results, because the return type was not unwrapped
+    # and the queryset was evaluated eagerly instead of being deferred with a
+    # LIMIT applied by the connection.
+    with CaptureQueriesContext(connection) as ctx:
+        result = schema.execute_sync(
+            """
+            query {
+                fruitsOptional (first: 2) {
+                    edges {
+                        node { id name }
+                    }
+                }
+            }
+            """,
+        )
+
+    assert result.errors is None
+    assert result.data is not None
+    edges = result.data["fruitsOptional"]["edges"]
+    assert len(edges) == 2
+
+    # The query that fetches the fruit rows must use a LIMIT so it doesn't
+    # pull the entire table into memory.
+    fetch_queries = [
+        q["sql"] for q in ctx.captured_queries if "fruit" in q["sql"].lower()
+    ]
+    assert any("LIMIT 3" in sql for sql in fetch_queries), fetch_queries
+
+
+def test_list_connection_distinct_total_count(
+    django_assert_num_queries: DjangoAssertNumQueries,
+):
+    @strawberry_django.filter_type(models.FruitType, lookups=True)
+    class FruitTypeFilter:
+        name: strawberry.auto
+
+    @strawberry_django.filter_type(models.Fruit, lookups=True)
+    class DistinctFruitFilter:
+        name: strawberry.auto
+        types: FruitTypeFilter | None
+        DISTINCT: bool | None
+
+    @strawberry_django.type(models.FruitType)
+    class FruitTypeGQL(relay.Node):
+        name: strawberry.auto
+
+    @strawberry_django.type(models.Fruit, filters=DistinctFruitFilter)
+    class FruitGQL(relay.Node):
+        name: strawberry.auto
+        types: list[FruitTypeGQL]
+
+    @strawberry.type
+    class DistinctQuery:
+        fruits: DjangoListConnection[FruitGQL] = strawberry_django.connection()
+
+    distinct_schema = strawberry.Schema(
+        query=DistinctQuery, extensions=[DjangoOptimizerExtension]
+    )
+
+    ft1 = models.FruitType.objects.create(name="tropical")
+    ft2 = models.FruitType.objects.create(name="citrus")
+
+    for name in ("banana", "apple", "orange"):
+        fruit = models.Fruit.objects.create(name=name)
+        fruit.types.add(ft1, ft2)
+
+    result = distinct_schema.execute_sync(
+        """
+        query {
+            fruits(
+                filters: {
+                    types: { name: { inList: ["tropical", "citrus"] } }
+                    DISTINCT: true
+                }
+            ) {
+                edges {
+                    node {
+                        id
+                        name
+                    }
+                }
+                totalCount
+            }
+        }
+        """
+    )
+    assert result.errors is None
+    assert result.data is not None
+    assert len(result.data["fruits"]["edges"]) == 3
+    assert result.data["fruits"]["totalCount"] == 3
+
+    paginated = distinct_schema.execute_sync(
+        """
+        query {
+            fruits(
+                first: 2
+                filters: {
+                    types: { name: { inList: ["tropical", "citrus"] } }
+                    DISTINCT: true
+                }
+            ) {
+                edges {
+                    node {
+                        id
+                        name
+                    }
+                }
+                totalCount
+                pageInfo {
+                    hasNextPage
+                }
+            }
+        }
+        """
+    )
+    assert paginated.errors is None
+    assert paginated.data is not None
+    assert len(paginated.data["fruits"]["edges"]) == 2
+    assert paginated.data["fruits"]["totalCount"] == 3
+    assert paginated.data["fruits"]["pageInfo"]["hasNextPage"] is True
+
+    # Non-distinct queries keep using the window annotation without an extra COUNT query.
+    with django_assert_num_queries(1):
+        non_distinct = distinct_schema.execute_sync(
+            """
+            query {
+                fruits(first: 2) {
+                    edges {
+                        node {
+                            id
+                            name
+                        }
+                    }
+                    totalCount
+                }
+            }
+            """
+        )
+    assert non_distinct.errors is None
+    assert non_distinct.data is not None
+    assert len(non_distinct.data["fruits"]["edges"]) == 2
+    assert non_distinct.data["fruits"]["totalCount"] == 3
+
+
+def test_list_connection_prefetched_distinct_total_count():
+    ft1 = models.FruitType.objects.create(name="tropical")
+    ft2 = models.FruitType.objects.create(name="citrus")
+    color = models.Color.objects.create(name="red")
+
+    for name in ("banana", "apple", "orange"):
+        fruit = models.Fruit.objects.create(name=name, color=color)
+        fruit.types.add(ft1, ft2)
+
+    qs = models.Fruit.objects.filter(types__in=[ft1, ft2]).distinct()
+    qs = apply_window_pagination(qs, related_field_id="color_id", offset=0, limit=10)
+    get_queryset_config(qs).optimized_by_prefetching = True
+    list(qs)
+
+    conn = DjangoListConnection.resolve_optimized_connection_by_prefetch(
+        qs,
+        info=None,  # type: ignore[arg-type]
+    )
+    assert isinstance(conn, DjangoListConnection)
+    conn.nodes = qs
+    assert conn.edges[0].node._strawberry_total_count == 6
+    assert conn.total_count() == 3

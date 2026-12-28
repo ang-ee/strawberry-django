@@ -95,6 +95,15 @@ def with_perm_checker(checker: "HasPerm"):
         perm_context.reset(token)
 
 
+@contextlib.contextmanager
+def reset_perm_context():
+    token = perm_context.set(PermContext())
+    try:
+        yield
+    finally:
+        perm_context.reset(token)
+
+
 def set_perm_safe(value: bool):
     perm_context.get().is_safe_list.append(value)
 
@@ -129,6 +138,7 @@ def filter_with_perms(qs: QuerySet[_M], info: Info) -> QuerySet[_M]:
             [p.perm for p in check.perms],
             any_perm=check.any_perm,
             with_superuser=check.with_superuser,
+            with_global_perms=check.with_global_perms,
         )
 
     set_perm_safe(True)
@@ -247,7 +257,7 @@ def _desc(desc):
     return f"{desc}\n\n{_return_condition.strip()}"
 
 
-class DjangoNoPermission(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class DjangoNoPermission(Exception):  # ruff: ignore[exception-class-without-error-suffix]
     """Raise to identify that the user doesn't have perms for a given retval."""
 
 
@@ -280,7 +290,7 @@ class DjangoPermissionExtension(FieldExtension, abc.ABC):
     @functools.cached_property
     def schema_directive(self) -> object:
         key = "__strawberry_directive_type__"
-        directive_class = getattr(self.__class__, key, None)
+        directive_class = self.__class__.__dict__.get(key)
 
         if directive_class is None:
 
@@ -293,6 +303,7 @@ class DjangoPermissionExtension(FieldExtension, abc.ABC):
             class AutoDirective: ...
 
             directive_class = AutoDirective
+            setattr(self.__class__, key, directive_class)
 
         return directive_class()
 
@@ -594,6 +605,13 @@ def _default_obj_perm_checker(info: Info, user: UserType):
     return perm_checker
 
 
+def _default_obj_only_perm_checker(info: Info, user: UserType):
+    def perm_checker(perm: PermDefinition, obj: Any) -> bool:
+        return user.has_perm(perm.perm, obj=obj)  # type: ignore
+
+    return perm_checker
+
+
 class HasPerm(DjangoPermissionExtension):
     """Defines permissions required to access the given object/field.
 
@@ -618,6 +636,12 @@ class HasPerm(DjangoPermissionExtension):
             as having permissions foe everything. This is false by default to avoid
             returning unexpected results. Setting this to true will avoid triggering
             has_perm checks.
+        with_global_perms:
+            If global (model-level) permissions should grant access when checking
+            permissions for objects. This is true by default. Setting this to false
+            will only consider the permissions assigned for the objects themselves
+            (e.g. through django-guardian), and can only be used with object level
+            checks (i.e. `HasSourcePerm` and `HasRetvalPerm`).
 
     Examples
     --------
@@ -657,6 +681,7 @@ class HasPerm(DjangoPermissionExtension):
         | None = None,
         with_anonymous: bool = True,
         with_superuser: bool = False,
+        with_global_perms: bool = True,
     ):
         super().__init__(
             message=message,
@@ -676,23 +701,33 @@ class HasPerm(DjangoPermissionExtension):
 
         assert all(isinstance(p, PermDefinition) for p in self.perms)
         self.target = target if target is not None else self.DEFAULT_TARGET
+        if not with_global_perms and self.target == PermTarget.GLOBAL:
+            raise ValueError(
+                f"{self.__class__.__name__} checks global permissions, so "
+                "`with_global_perms=False` can only be used with object level "
+                "checks (i.e. `HasSourcePerm` and `HasRetvalPerm`)"
+            )
+
         self.permissions = perms
         self.any_perm = any_perm
         self.perm_checker = (
             perm_checker if perm_checker is not None else _default_perm_checker
         )
-        self.obj_perm_checker = (
-            obj_perm_checker
-            if obj_perm_checker is not None
-            else _default_obj_perm_checker
-        )
+        if obj_perm_checker is None:
+            obj_perm_checker = (
+                _default_obj_perm_checker
+                if with_global_perms
+                else _default_obj_only_perm_checker
+            )
+        self.obj_perm_checker = obj_perm_checker
         self.with_anonymous = with_anonymous
         self.with_superuser = with_superuser
+        self.with_global_perms = with_global_perms
 
     @functools.cached_property
     def schema_directive(self) -> object:
         key = "__strawberry_directive_class__"
-        directive_class = getattr(self.__class__, key, None)
+        directive_class = self.__class__.__dict__.get(key)
 
         if directive_class is None:
 
@@ -713,6 +748,7 @@ class HasPerm(DjangoPermissionExtension):
                 )
 
             directive_class = AutoDirective
+            setattr(self.__class__, key, directive_class)
 
         return directive_class(
             permissions=list(self.perms),
@@ -826,7 +862,7 @@ class HasPerm(DjangoPermissionExtension):
             return list(self._resolve_iterable_obj(source, user, obj, info=info))
 
         cache = self._get_cache(info, user)
-        cache_key = (self.perms, self.any_perm, obj)
+        cache_key = (self.perms, self.any_perm, self.with_global_perms, obj)
         has_perm = cache.get(cache_key)
 
         if has_perm is None:
@@ -857,7 +893,7 @@ class HasPerm(DjangoPermissionExtension):
         checker = self.obj_perm_checker(info, user)
 
         for obj in objs:
-            cache_key = (self.perms, self.any_perm, obj)
+            cache_key = (self.perms, self.any_perm, self.with_global_perms, obj)
             has_perm = cache.get(cache_key)
 
             if has_perm is None:

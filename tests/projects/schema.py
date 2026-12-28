@@ -1,5 +1,5 @@
 import asyncio
-import datetime
+import datetime as dt
 import decimal
 from collections.abc import Iterable
 from typing import Annotated, Optional, cast
@@ -568,6 +568,20 @@ class Query:
             extensions=[HasRetvalPerm(perms=["projects.view_issue"])],
         )
     )
+    # User permission on the resolved object for "projects.view_issue",
+    # without considering the user's global permissions
+    issue_obj_perm_required_no_global_optional: IssueType | None = (
+        strawberry_django.node(
+            extensions=[
+                HasRetvalPerm(perms=["projects.view_issue"], with_global_perms=False)
+            ],
+        )
+    )
+    issue_list_obj_perm_required_no_global: list[IssueType] = strawberry_django.field(
+        extensions=[
+            HasRetvalPerm(perms=["projects.view_issue"], with_global_perms=False)
+        ],
+    )
 
     @strawberry_django.field(
         extensions=[HasPerm(perms=["projects.view_issue"], with_superuser=True)]
@@ -644,7 +658,7 @@ class Mutation:
             decimal.Decimal,
             strawberry.argument(description="The project's cost"),
         ],
-        due_date: datetime.datetime | None = None,
+        due_date: dt.datetime | None = None,
     ) -> ProjectType:
         """Create project documentation."""
         if cost > 500:

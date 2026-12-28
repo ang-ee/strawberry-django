@@ -296,7 +296,7 @@ to worry about its internal logic.
 For that this integration provides 2 decorators that can be used:
 
 - `strawberry_django.model_property`: similar to `@property` but accepts optimization hints
-- `strawberry_django.cached_model_property`: similar to `@cached_property` but accepts
+- `strawberry_django.model_cached_property`: similar to `@cached_property` but accepts
   optimization hints
 
 The example in the previous section could be written using `@model_property` like this:
@@ -524,6 +524,31 @@ class Query:
 > [!WARNING]
 > Make sure to add `get_queryset` to your interface type, to force the optimizer to use
 > `prefetch_related`, otherwise this technique will not work for relation fields.
+
+## Subscriptions
+
+Querysets resolved while executing a subscription event are optimized the same way as
+the ones in a mutation, which means that `QuerySet.only()` is not applied to them:
+
+```python
+@strawberry.type
+class IssuesChanged:
+    @strawberry_django.field
+    def issues(self) -> list[IssueType]:
+        return Issue.objects.all()  # optimized for each event
+
+
+@strawberry.type
+class Subscription:
+    @strawberry.subscription
+    async def issues_changed(self) -> AsyncGenerator[IssuesChanged, None]:
+        async for _ in listen_for_changes():
+            yield IssuesChanged()
+```
+
+Model instances yielded directly by the subscription were already fetched when they get
+to the optimizer, so their relations can't be optimized. Yield something that resolves
+to a queryset instead, like in the example above.
 
 ## Temporarily Turning Off the Optimizer
 

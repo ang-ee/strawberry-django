@@ -16,14 +16,17 @@ from strawberry import Info, relay
 from strawberry.relay import NodeType, PageInfo, from_base64
 from strawberry.relay.types import NodeIterableType
 from strawberry.relay.utils import should_resolve_list_connection_edges
-from strawberry.types import get_object_definition
-from strawberry.types.base import StrawberryContainer
 from strawberry.utils.await_maybe import AwaitableOrValue
 from strawberry.utils.inspect import in_async_context
 from typing_extensions import Self
 
-from strawberry_django.pagination import apply_window_pagination, get_total_count
+from strawberry_django.pagination import (
+    apply_window_pagination,
+    get_cached_total_count,
+    get_total_count,
+)
 from strawberry_django.queryset import get_queryset_config
+from strawberry_django.relay.utils import resolve_edge_class
 from strawberry_django.resolvers import django_resolver
 
 
@@ -342,11 +345,17 @@ class DjangoCursorConnection(relay.Connection[relay.NodeType]):
     )
 
     @strawberry.field(description="Total quantity of existing nodes.")
-    @django_resolver
     def total_count(self) -> int:
         assert self.total_count_qs is not None
 
-        return get_total_count(self.total_count_qs)
+        total_count = get_cached_total_count(self.total_count_qs)
+        if total_count is None:
+            # Getting the count requires a query; django_resolver defers it
+            # to a thread when running in an async context.
+            total_count = cast(
+                "int", django_resolver(get_total_count)(self.total_count_qs)
+            )
+        return total_count
 
     @classmethod
     def resolve_connection(
@@ -382,16 +391,7 @@ class DjangoCursorConnection(relay.Connection[relay.NodeType]):
             ordering_descriptors = get_queryset_config(qs).ordering_descriptors
             assert ordering_descriptors is not None
 
-        type_def = get_object_definition(cls)
-        assert type_def
-        field_def = type_def.get_field("edges")
-        assert field_def
-
-        field = field_def.resolve_type(type_definition=type_def)
-        while isinstance(field, StrawberryContainer):
-            field = field.of_type
-
-        edge_class = cast("DjangoCursorEdge[NodeType]", field)
+        edge_class = cast("DjangoCursorEdge[NodeType]", resolve_edge_class(cls))
 
         if not should_resolve_list_connection_edges(info):
             return cls(

@@ -131,8 +131,8 @@ def process_order(
         if f_value is UNSET or (f_value is None and not f.metadata.get(WITH_NONE_META)):
             continue
 
-        if isinstance(f, FilterOrderField) and f.base_resolver:
-            res = f.base_resolver(
+        if isinstance(f, FilterOrderField) and f.filter_order_resolver:
+            res = f.filter_order_resolver(
                 order,
                 info,
                 value=f_value,
@@ -177,7 +177,7 @@ def apply(
     sequence: dict[str, OrderSequence] = {}
     if info is not None and info._raw_info.field_nodes:
         field_node = info._raw_info.field_nodes[0]
-        for arg in field_node.arguments:
+        for arg in field_node.arguments or ():
             if arg.name.value != ORDER_ARG or not isinstance(
                 arg.value, ObjectValueNode
             ):
@@ -215,8 +215,8 @@ def process_ordering_default(
         if f_value is UNSET or (f_value is None and not f.metadata.get(WITH_NONE_META)):
             continue
 
-        if isinstance(f, FilterOrderField) and f.base_resolver:
-            res = f.base_resolver(
+        if isinstance(f, FilterOrderField) and f.filter_order_resolver:
+            res = f.filter_order_resolver(
                 ordering,
                 info,
                 value=f_value,
@@ -396,7 +396,7 @@ def order_type(
     def wrapper(cls):
         for fname, type_ in get_annotations(cls).items():
             if is_auto(type_):
-                type_ = Ordering  # ruff: ignore[redefined-loop-name]
+                type_ = Ordering  # ruff: ignore[redefined-for-or-with-target]
 
             cls.__annotations__[fname] = Optional[type_]  # ruff: ignore[non-pep604-annotation-optional]
 
@@ -436,7 +436,7 @@ def order(
     def wrapper(cls):
         for fname, type_ in get_annotations(cls).items():
             if is_auto(type_):
-                type_ = Ordering  # ruff: ignore[redefined-loop-name]
+                type_ = Ordering  # ruff: ignore[redefined-for-or-with-target]
 
             cls.__annotations__[fname] = Optional[type_]  # ruff: ignore[non-pep604-annotation-optional]
 

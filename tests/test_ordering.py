@@ -401,7 +401,9 @@ def test_order_type():
             f.name,
             f.__class__,
             f.type,
-            f.base_resolver.__class__ if f.base_resolver else None,
+            f.filter_order_resolver.__class__
+            if isinstance(f, FilterOrderField) and f.filter_order_resolver
+            else None,
         )
         for f in get_object_definition(FruitOrder, strict=True).fields
     ] == [
@@ -473,3 +475,27 @@ def test_order_nulls(query, db, fruits):
         {"id": str(f3.id)},
         {"id": str(f2.id)},
     ]
+
+
+def test_order_field_with_sequence(db, fruits):
+    received_sequences = []
+
+    @strawberry_django.order_type(models.Fruit)
+    class SequenceFruitOrder:
+        @strawberry_django.order_field
+        def name(self, prefix: str, value: auto, sequence):
+            received_sequences.append(sequence)
+            return [value.resolve(f"{prefix}name")]
+
+    @strawberry.type
+    class Query:
+        fruits: list[Fruit] = strawberry_django.field(ordering=SequenceFruitOrder)
+
+    schema = strawberry.Schema(query=Query)
+
+    result = schema.execute_sync("{ fruits(ordering: [{ name: ASC }]) { name } }")
+    assert not result.errors
+    assert result.data == {
+        "fruits": [{"name": "banana"}, {"name": "raspberry"}, {"name": "strawberry"}]
+    }
+    assert received_sequences == [{}]

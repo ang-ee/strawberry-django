@@ -632,7 +632,7 @@ def test_entities_resolver_with_custom_resolve_reference():
         name: strawberry.auto
 
         @classmethod
-        def resolve_reference(cls, id: int, **kwargs) -> models.Fruit:  # ruff: ignore[builtin-argument-shadowing]
+        def resolve_reference(cls, id: int, **kwargs) -> models.Fruit:  # ruff: ignore[builtin-parameter-shadowing]
             custom_called.append(id)
             return models.Fruit.objects.get(id=id)
 
@@ -682,7 +682,7 @@ def test_entities_resolver_with_optimizer():
     schema = FederationSchema(
         query=Query,
         types=[FruitType],
-        extensions=[DjangoOptimizerExtension()],
+        extensions=[DjangoOptimizerExtension],
     )
 
     fruit = models.Fruit.objects.create(name="optimized")
@@ -732,7 +732,7 @@ def test_entities_resolver_with_optimizer_and_fk():
     schema = FederationSchema(
         query=Query,
         types=[FruitType, ColorType],
-        extensions=[DjangoOptimizerExtension()],
+        extensions=[DjangoOptimizerExtension],
     )
 
     color = models.Color.objects.create(name="yellow")
@@ -906,3 +906,29 @@ def test_sdl_field_provides_renders_fieldset():
     sdl = str(schema)
 
     assert '@provides(fields: "name")' in sdl
+
+
+@pytest.mark.django_db
+def test_field_with_queryset():
+    """Test that a federated field retrieves its objects from its queryset."""
+
+    @strawberry_django.federation.type(models.Fruit, keys=["id"])
+    class FruitType:
+        id: strawberry.auto
+        name: strawberry.auto
+
+    @strawberry.type
+    class Query:
+        berries: list[FruitType] = strawberry_django.federation.field(
+            queryset=models.Fruit.objects.filter(name__endswith="berry"),
+        )
+
+    schema = FederationSchema(query=Query)
+
+    models.Fruit.objects.create(name="strawberry")
+    models.Fruit.objects.create(name="banana")
+
+    result = schema.execute_sync("query { berries { name } }")
+
+    assert result.errors is None
+    assert result.data == {"berries": [{"name": "strawberry"}]}

@@ -9,7 +9,7 @@ from asgiref.sync import sync_to_async
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 from django.db.models.constants import LOOKUP_SEP
-from django.db.models.fields.files import FileDescriptor
+from django.db.models.fields.files import FieldFile
 from django.db.models.manager import BaseManager
 from strawberry.utils.inspect import in_async_context
 from typing_extensions import ParamSpec
@@ -35,9 +35,6 @@ def default_qs_hook(qs: models.QuerySet[_M]) -> models.QuerySet[_M]:
         # return sliced queryset as-is
         return qs
 
-    # FIXME: We probably won't need this anymore when we can use graphql-core 3.3.0+
-    # as its `complete_list_value` gives a preference to async iteration it if is
-    # provided by the object.
     # This is what QuerySet does internally to fetch results.
     # After this, iterating over the queryset should be async safe
     if qs._result_cache is None:  # type: ignore
@@ -195,7 +192,7 @@ def _django_getattr(
         args = (default,) if default is not _SENTINEL else ()
         result = getattr(obj, name, *args)
 
-    if empty_file_descriptor_as_null and isinstance(result, FileDescriptor):
+    if empty_file_descriptor_as_null and isinstance(result, FieldFile) and not result:
         result = None
     return result
 

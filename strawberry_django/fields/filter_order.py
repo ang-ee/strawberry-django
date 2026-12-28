@@ -36,6 +36,7 @@ OBJECT_ORDER_NAME: Final[str] = "order"
 WITH_NONE_META: Final[str] = "WITH_NONE_META"
 RESOLVE_VALUE_META: Final[str] = "RESOLVE_VALUE_META"
 SKIP_FILTER_META: Final[str] = "SKIP_QUERYSET_FILTER_META"
+REQUIRED_META: Final[str] = "REQUIRED_META"
 
 
 class FilterOrderFieldResolver(StrawberryResolver):
@@ -87,7 +88,7 @@ class FilterOrderFieldResolver(StrawberryResolver):
             raise ForbiddenFieldArgumentError(self, [p.name for p in exta_params])
 
     @cached_property
-    def type_annotation(self) -> StrawberryAnnotation | None:
+    def value_annotation(self) -> Any | None:
         param = self.reserved_parameters[VALUE_PARAM]
         if param and param is not inspect.Signature.empty:
             annotation = param.annotation
@@ -96,9 +97,17 @@ class FilterOrderFieldResolver(StrawberryResolver):
 
                 annotation = ordering.Ordering
 
-            return StrawberryAnnotation(Optional[annotation])  # ruff: ignore[non-pep604-annotation-optional]
+            return annotation
 
         return None
+
+    @cached_property
+    def type_annotation(self) -> StrawberryAnnotation | None:
+        annotation = self.value_annotation
+        if annotation is None:
+            return None
+
+        return StrawberryAnnotation(Optional[annotation])  # ruff: ignore[non-pep604-annotation-optional]
 
     def __call__(  # type: ignore
         self,
@@ -128,14 +137,22 @@ class FilterOrderFieldResolver(StrawberryResolver):
             kwargs[info_parameter.name] = queryset
 
         if info_parameter := self.reserved_parameters.get(SEQUENCE_PARAMSPEC):
-            assert sequence is not None
-            kwargs[info_parameter.name] = sequence
+            # The sequence is unknown when the order is given through a variable,
+            # or when using `ordering`, where the list itself defines the sequence
+            kwargs[info_parameter.name] = sequence if sequence is not None else {}
 
         return super().__call__(*args, **kwargs)
 
 
 class FilterOrderField(StrawberryField):
-    base_resolver: FilterOrderFieldResolver | None  # type: ignore
+    # The filter or order method, called when the filters or the ordering are
+    # applied. It isn't the field's resolver, as input fields aren't resolved.
+    filter_order_resolver: FilterOrderFieldResolver | None = None
+
+    def __copy__(self) -> Self:
+        new_field = super().__copy__()
+        new_field.filter_order_resolver = self.filter_order_resolver
+        return new_field
 
     def __call__(self, resolver: _RESOLVER_TYPE) -> Self | FilterOrderFieldResolver:  # type: ignore
         if not isinstance(resolver, StrawberryResolver):
@@ -148,15 +165,21 @@ class FilterOrderField(StrawberryField):
                 f'found "{type(resolver)}"'
             )
 
-        super().__call__(resolver)
-        self._arguments = []
+        # like for resolvers, arguments without annotations are reported first
+        resolver.arguments  # ruff: ignore[useless-expression]
         resolver.validate_filter_arguments()
 
         if resolver.name in {OBJECT_FILTER_NAME, OBJECT_ORDER_NAME}:
             # For object filter we return resolver
             return resolver
 
-        self.init = self.compare = self.repr = True
+        self.filter_order_resolver = resolver
+        # The field's type is the type of the method's `value` argument, made
+        # optional unless the field is required
+        if self.metadata.get(REQUIRED_META, False):
+            self.type_annotation = StrawberryAnnotation(resolver.value_annotation)
+        else:
+            self.type_annotation = resolver.type_annotation
         return self
 
 
@@ -177,6 +200,7 @@ def filter_field(
     filter_none: bool = False,
     resolve_value: bool = UNSET,
     skip_queryset_filter: bool = False,
+    required: bool = False,
 ) -> T: ...
 
 
@@ -196,6 +220,7 @@ def filter_field(
     filter_none: bool = False,
     resolve_value: bool = UNSET,
     skip_queryset_filter: bool = False,
+    required: bool = False,
 ) -> Any: ...
 
 
@@ -215,6 +240,7 @@ def filter_field(
     filter_none: bool = False,
     resolve_value: bool = UNSET,
     skip_queryset_filter: bool = False,
+    required: bool = False,
 ) -> StrawberryField: ...
 
 
@@ -233,6 +259,7 @@ def filter_field(
     filter_none: bool = False,
     resolve_value: bool = UNSET,
     skip_queryset_filter: bool = False,
+    required: bool = False,
     # This init parameter is used by pyright to determine whether this field
     # is added in the constructor or not. It is not used to change
     # any behavior at the moment.
@@ -260,6 +287,7 @@ def filter_field(
     metadata[RESOLVE_VALUE_META] = resolve_value
     metadata[WITH_NONE_META] = filter_none
     metadata[SKIP_FILTER_META] = skip_queryset_filter
+    metadata[REQUIRED_META] = required
 
     field_ = FilterOrderField(
         python_name=None,

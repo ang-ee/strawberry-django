@@ -16,6 +16,7 @@ from strawberry.types.base import (
     WithStrawberryObjectDefinition,
 )
 from strawberry.types.field import UNRESOLVED, StrawberryField
+from strawberry.types.lazy_type import LazyType
 from strawberry.types.union import StrawberryUnion
 from strawberry.utils.inspect import get_specialized_type_var_map
 
@@ -42,6 +43,8 @@ _QS = TypeVar("_QS", bound="models.QuerySet")
 
 
 class StrawberryDjangoFieldBase(StrawberryField):
+    _resolved_lazy_type: tuple[LazyType, type] | None = None
+
     def __init__(
         self,
         django_name: str | None = None,
@@ -84,7 +87,7 @@ class StrawberryDjangoFieldBase(StrawberryField):
     def django_type(self) -> type[WithStrawberryDjangoObjectDefinition] | None:
         from strawberry_django.pagination import OffsetPaginated
 
-        origin = unwrap_type(self.type)
+        origin = self._unwrap_field_type(self.type)
 
         object_definition = get_object_definition(origin)
 
@@ -110,11 +113,9 @@ class StrawberryDjangoFieldBase(StrawberryField):
         if isinstance(origin, StrawberryUnion):
             origin_list: list[type[WithStrawberryDjangoObjectDefinition]] = []
             for t in origin.types:
-                while isinstance(t, StrawberryContainer):
-                    t = t.of_type  # ruff: ignore[redefined-loop-name]
-
-                if has_django_definition(t):
-                    origin_list.append(t)
+                unwrapped = unwrap_type(t)
+                if has_django_definition(unwrapped):
+                    origin_list.append(unwrapped)
 
             origin = origin_list[0] if len(origin_list) == 1 else None
 
@@ -171,10 +172,28 @@ class StrawberryDjangoFieldBase(StrawberryField):
         resolver = self.base_resolver
         assert resolver
 
-        if not resolver.is_async:
+        # Library-internal resolvers marked `is_async_safe` never run a query
+        # themselves, so they can skip the sync_to_async thread hop entirely.
+        if not resolver.is_async and not getattr(
+            resolver.wrapped_func, "is_async_safe", False
+        ):
             resolver = django_resolver(resolver, qs_hook=None)
 
         return resolver
+
+    def _unwrap_field_type(self, type_: Any):
+        while isinstance(type_, StrawberryContainer):
+            type_ = type_.of_type
+        if not isinstance(type_, LazyType):
+            return type_
+
+        cached = self._resolved_lazy_type
+        if cached is not None and cached[0] is type_:
+            return cached[1]
+
+        resolved = unwrap_type(type_)
+        self._resolved_lazy_type = (type_, resolved)
+        return resolved
 
     def resolve_type(
         self,
@@ -188,7 +207,9 @@ class StrawberryDjangoFieldBase(StrawberryField):
             return resolved
 
         try:
-            resolved_django_type = get_django_definition(unwrap_type(resolved))
+            resolved_django_type = get_django_definition(
+                self._unwrap_field_type(resolved)
+            )
         except (KeyError, ImportError):
             return UNRESOLVED
 

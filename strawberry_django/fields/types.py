@@ -1,9 +1,12 @@
-import datetime
+import datetime as dt
 import decimal
 import enum
 import inspect
 import re
 import uuid
+from collections.abc import Callable
+from json import dumps as json_dumps
+from json import loads as json_loads
 from types import FunctionType
 from typing import (
     TYPE_CHECKING,
@@ -62,6 +65,22 @@ class DjangoFileType:
 class DjangoImageType(DjangoFileType):
     width: int
     height: int
+
+
+@strawberry.type
+class DjangoGeometryType:
+    wkt: str
+    ewkt: str
+    srid: int | None
+    geom_type: str
+
+    @strawberry.field(
+        description="The geometry as a GeoJSON object, transformed to EPSG:4326."
+    )
+    def geojson(self, root: strawberry.Parent[Any]) -> JSON:
+        # GeoJSON (RFC 7946) is always in EPSG:4326
+        geom = root if root.srid in {None, 4326} else root.transform(4326, clone=True)
+        return json_loads(geom.json)
 
 
 @strawberry.type
@@ -232,8 +251,8 @@ field_type_map: dict[
     fields.BigIntegerField: int,
     fields.BooleanField: bool,
     fields.CharField: str,
-    fields.DateField: datetime.date,
-    fields.DateTimeField: datetime.datetime,
+    fields.DateField: dt.date,
+    fields.DateTimeField: dt.datetime,
     fields.DecimalField: decimal.Decimal,
     fields.EmailField: str,
     fields.FilePathField: str,
@@ -247,7 +266,7 @@ field_type_map: dict[
     fields.SmallAutoField: strawberry.ID,
     fields.SmallIntegerField: int,
     fields.TextField: str,
-    fields.TimeField: datetime.time,
+    fields.TimeField: dt.time,
     fields.URLField: str,
     fields.UUIDField: uuid.UUID,
     json.JSONField: JSON,
@@ -275,6 +294,7 @@ except ImproperlyConfigured:
     MultilineString = None
     MultiPolygon = None
     Geometry = None
+    geos_field_type_map: dict[type[fields.Field], type] = {}
 else:
     # Alias the geos types for backwards compatibility
     Point = geos.Point
@@ -286,86 +306,143 @@ else:
     MultiPolygon = geos.MultiPolygon
     Geometry = geos.GEOSGeometry
 
+    _GEOMETRY_INPUT_FORMATS = "WKT, EWKT, HEXEWKB or GeoJSON (string or object)"
+
+    def _parse_geometry(
+        geom_class: type[geos.GEOSGeometry],
+        from_coordinates: Callable[[Any], geos.GEOSGeometry] | None = None,
+    ) -> Callable[[Any], geos.GEOSGeometry]:
+        def parse(value: Any) -> geos.GEOSGeometry:
+            if isinstance(value, str | dict):
+                geom = geos.GEOSGeometry(
+                    json_dumps(value) if isinstance(value, dict) else value
+                )
+                # GeoJSON and WKB have no LinearRing type and represent rings as
+                # closed LineStrings
+                if geom_class is geos.LinearRing and type(geom) is geos.LineString:
+                    geom = geos.LinearRing(geom.coords, srid=geom.srid)
+                if not isinstance(geom, geom_class):
+                    raise TypeError(
+                        f"Expected a {geom_class.__name__} geometry, "
+                        f"got {geom.geom_type}"
+                    )
+                return geom
+
+            if from_coordinates is None:
+                raise TypeError(f"Expected {_GEOMETRY_INPUT_FORMATS}")
+
+            return from_coordinates(value)
+
+        return parse
+
     DEFAULT_SCALAR_REGISTRY.update({
         geos.Point: strawberry.scalar(
             name="Point",
             serialize=lambda v: v.tuple if isinstance(v, geos.Point) else v,
-            parse_value=geos.Point,
-            description="Represents a point as `(x, y, z)` or `(x, y)`.",
+            parse_value=_parse_geometry(geos.Point, geos.Point),
+            description=(
+                "Represents a point as `(x, y, z)` or `(x, y)`. "
+                f"Input also accepts {_GEOMETRY_INPUT_FORMATS}."
+            ),
         ),
         geos.LineString: strawberry.scalar(
             name="LineString",
             serialize=lambda v: v.tuple if isinstance(v, geos.LineString) else v,
-            parse_value=geos.LineString,
+            parse_value=_parse_geometry(geos.LineString, geos.LineString),
             description=(
                 "A geographical line that gets multiple 'x, y' or 'x, y, z'"
-                " tuples to form a line."
+                " tuples to form a line. "
+                f"Input also accepts {_GEOMETRY_INPUT_FORMATS}."
             ),
         ),
         geos.LinearRing: strawberry.scalar(
             name="LinearRing",
             serialize=lambda v: v.tuple if isinstance(v, geos.LinearRing) else v,
-            parse_value=geos.LinearRing,
+            parse_value=_parse_geometry(geos.LinearRing, geos.LinearRing),
             description=(
                 "A geographical line that gets multiple 'x, y' or 'x, y, z' "
                 "tuples to form a line. It must be a circle. "
-                "E.g. It maps back to itself."
+                "E.g. It maps back to itself. "
+                f"Input also accepts {_GEOMETRY_INPUT_FORMATS}."
             ),
         ),
         geos.Polygon: strawberry.scalar(
             name="Polygon",
             serialize=lambda v: v.tuple if isinstance(v, geos.Polygon) else v,
-            parse_value=lambda v: geos.Polygon(*[geos.LinearRing(x) for x in v]),
+            parse_value=_parse_geometry(
+                geos.Polygon,
+                lambda v: geos.Polygon(*[geos.LinearRing(x) for x in v]),
+            ),
             description=(
                 "A geographical object that gets 1 or 2 LinearRing objects"
-                " as external and internal rings."
+                " as external and internal rings. "
+                f"Input also accepts {_GEOMETRY_INPUT_FORMATS}."
             ),
         ),
         geos.MultiPoint: strawberry.scalar(
             name="MultiPoint",
             serialize=lambda v: v.tuple if isinstance(v, geos.MultiPoint) else v,
-            parse_value=lambda v: geos.MultiPoint(*[geos.Point(x) for x in v]),
-            description="A geographical object that contains multiple Points.",
+            parse_value=_parse_geometry(
+                geos.MultiPoint,
+                lambda v: geos.MultiPoint(*[geos.Point(x) for x in v]),
+            ),
+            description=(
+                "A geographical object that contains multiple Points. "
+                f"Input also accepts {_GEOMETRY_INPUT_FORMATS}."
+            ),
         ),
         geos.MultiLineString: strawberry.scalar(
             name="MultiLineString",
             serialize=lambda v: v.tuple if isinstance(v, geos.MultiLineString) else v,
-            parse_value=lambda v: geos.MultiLineString(*[
-                geos.LineString(x) for x in v
-            ]),
-            description="A geographical object that contains multiple line strings.",
+            parse_value=_parse_geometry(
+                geos.MultiLineString,
+                lambda v: geos.MultiLineString(*[geos.LineString(x) for x in v]),
+            ),
+            description=(
+                "A geographical object that contains multiple line strings. "
+                f"Input also accepts {_GEOMETRY_INPUT_FORMATS}."
+            ),
         ),
         geos.MultiPolygon: strawberry.scalar(
             name="MultiPolygon",
             serialize=lambda v: v.tuple if isinstance(v, geos.MultiPolygon) else v,
-            parse_value=lambda v: geos.MultiPolygon(
-                *[geos.Polygon(*list(x)) for x in v],
+            parse_value=_parse_geometry(
+                geos.MultiPolygon,
+                lambda v: geos.MultiPolygon(*[geos.Polygon(*list(x)) for x in v]),
             ),
-            description="A geographical object that contains multiple polygons.",
+            description=(
+                "A geographical object that contains multiple polygons. "
+                f"Input also accepts {_GEOMETRY_INPUT_FORMATS}."
+            ),
         ),
         geos.GEOSGeometry: strawberry.scalar(
             name="Geometry",
             serialize=lambda v: v.tuple if isinstance(v, geos.GEOSGeometry) else v,  # type: ignore[attr-defined]
-            parse_value=geos.GEOSGeometry,
+            parse_value=_parse_geometry(geos.GEOSGeometry),
             description=(
                 "An arbitrary geographical object. One of Point, "
                 "LineString, LinearRing, Polygon, MultiPoint, "
-                "MultiLineString, MultiPolygon."
+                "MultiLineString, MultiPolygon. "
+                f"Input accepts {_GEOMETRY_INPUT_FORMATS}."
             ),
         ),
     })
 
-    field_type_map.update(
-        {
-            geos_fields.PointField: Point,
-            geos_fields.LineStringField: LineString,
-            geos_fields.PolygonField: Polygon,
-            geos_fields.MultiPointField: MultiPoint,
-            geos_fields.MultiLineStringField: MultiLineString,
-            geos_fields.MultiPolygonField: MultiPolygon,
-            geos_fields.GeometryField: Geometry,
-        },
-    )
+    geos_field_type_map = {
+        geos_fields.PointField: Point,
+        geos_fields.LineStringField: LineString,
+        geos_fields.PolygonField: Polygon,
+        geos_fields.MultiPointField: MultiPoint,
+        geos_fields.MultiLineStringField: MultiLineString,
+        geos_fields.MultiPolygonField: MultiPolygon,
+        geos_fields.GeometryField: Geometry,
+    }
+    field_type_map.update({**geos_field_type_map})
+
+# Used for output instead of the geometry scalars, unless USE_GEOMETRY_SCALARS is set
+geometry_object_type_map: dict[type[fields.Field], type] = dict.fromkeys(
+    geos_field_type_map, DjangoGeometryType
+)
 
 
 input_field_type_map: dict[
@@ -382,6 +459,8 @@ input_field_type_map: dict[
     reverse_related.ManyToManyRel: ManyToManyInput,
     reverse_related.ManyToOneRel: ManyToOneInput,
     reverse_related.OneToOneRel: OneToOneInput,
+    # Inputs and filters always use the geometry scalars
+    **geos_field_type_map,
 }
 
 
@@ -417,12 +496,35 @@ relay_input_field_type_map: dict[
 }
 
 
-def _resolve_array_field_type(model_field: Field):
+_MISSING: Any = object()
+
+
+def _get_mapped_type(model_field_type: type, *type_maps: dict[Any, Any]) -> Any:
+    """Get the type mapped to a model field class, or to its closest mapped base class.
+
+    This allows subclasses of mapped fields (e.g. a custom `CharField` subclass)
+    to be resolved without registering them. The classes in the field's MRO are
+    looked up in order, so the most specific mapping always wins. When more than
+    one map is given, the earlier ones take precedence for the same class.
+    """
+    for cls in model_field_type.__mro__:
+        for type_map in type_maps:
+            mapped = type_map.get(cls, _MISSING)
+            if mapped is not _MISSING:
+                return mapped
+
+    return NotImplemented
+
+
+def _resolve_array_field_type(
+    model_field: Field,
+    type_map: dict[Any, Any] = field_type_map,
+):
     assert ArrayField is not None
     if isinstance(model_field, ArrayField):
-        return list[_resolve_array_field_type(model_field.base_field)]
+        return list[_resolve_array_field_type(model_field.base_field, type_map)]
 
-    base_field = field_type_map.get(type(model_field), NotImplemented)
+    base_field = _get_mapped_type(type(model_field), type_map)
     if base_field is NotImplemented:
         raise NotImplementedError(
             f"GraphQL type for model field '{model_field}' has not been implemented",
@@ -436,6 +538,10 @@ def resolve_model_field_type(
     django_type: "StrawberryDjangoDefinition",
 ):
     settings = django_settings()
+    # Inputs and filters always use the geometry scalars
+    use_geometry_type = (
+        not settings["USE_GEOMETRY_SCALARS"] and not django_type.is_input
+    )
 
     # Django choices field
     if (
@@ -509,15 +615,23 @@ def resolve_model_field_type(
             model_field._strawberry_enum = field_type  # type: ignore
     # Generated fields
     elif isinstance(model_field, GeneratedField):
-        model_field_type = type(model_field.output_field)  # type: ignore
-        field_type = field_type_map.get(model_field_type, NotImplemented)
+        field_type = _get_mapped_type(
+            type(model_field.output_field),  # type: ignore
+            {**field_type_map, **geometry_object_type_map}
+            if use_geometry_type
+            else field_type_map,
+        )
     elif ArrayField is not None and isinstance(model_field, ArrayField):
-        field_type = _resolve_array_field_type(model_field)
+        field_type = _resolve_array_field_type(
+            model_field,
+            {**field_type_map, **geometry_object_type_map}
+            if use_geometry_type
+            else field_type_map,
+        )
     # Every other Field possibility
     else:
         force_global_id = settings["MAP_AUTO_ID_AS_GLOBAL_ID"]
-        model_field_type = type(model_field)
-        field_type: Any = None
+        field_type: Any
 
         if django_type.is_filter and model_field.is_relation:
             field_type = (
@@ -525,19 +639,22 @@ def resolve_model_field_type(
                 if force_global_id
                 else filters.get_django_model_filter_input_type()
             )
-        elif django_type.is_input:
-            input_type_map = input_field_type_map
-            if force_global_id:
-                input_type_map = {**input_type_map, **relay_input_field_type_map}
+        else:
+            type_maps: list[dict[Any, Any]] = []
+            if django_type.is_input:
+                input_type_map = input_field_type_map
+                if force_global_id:
+                    input_type_map = {**input_type_map, **relay_input_field_type_map}
+                type_maps.append(input_type_map)
 
-            field_type = input_type_map.get(model_field_type)
-
-        if field_type is None:
             type_map = field_type_map
             if force_global_id:
                 type_map = {**type_map, **relay_field_type_map}
+            if use_geometry_type:
+                type_map = {**type_map, **geometry_object_type_map}
+            type_maps.append(type_map)
 
-            field_type = type_map.get(model_field_type, NotImplemented)
+            field_type = _get_mapped_type(type(model_field), *type_maps)
 
     if field_type is NotImplemented:
         raise NotImplementedError(

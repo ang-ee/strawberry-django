@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import decimal
 import uuid
 import warnings
@@ -9,6 +9,7 @@ from typing import (
 )
 
 import strawberry
+from django.core.exceptions import ImproperlyConfigured
 from django.db.models import Q
 from strawberry import UNSET
 
@@ -139,7 +140,7 @@ class StrFilterLookup(BaseFilterLookup[str]):
 
 
 @strawberry.input
-class DateFilterLookup(ComparisonFilterLookup[datetime.date]):
+class DateFilterLookup(ComparisonFilterLookup[dt.date]):
     year: ComparisonFilterLookup[int] | None = UNSET
     month: ComparisonFilterLookup[int] | None = UNSET
     day: ComparisonFilterLookup[int] | None = UNSET
@@ -155,7 +156,7 @@ class DateFilterLookup(ComparisonFilterLookup[datetime.date]):
 
 
 @strawberry.input
-class TimeFilterLookup(ComparisonFilterLookup[datetime.time]):
+class TimeFilterLookup(ComparisonFilterLookup[dt.time]):
     hour: ComparisonFilterLookup[int] | None = UNSET
     minute: ComparisonFilterLookup[int] | None = UNSET
     second: ComparisonFilterLookup[int] | None = UNSET
@@ -166,7 +167,7 @@ class TimeFilterLookup(ComparisonFilterLookup[datetime.time]):
 
 
 @strawberry.input
-class DatetimeFilterLookup(ComparisonFilterLookup[datetime.datetime]):
+class DatetimeFilterLookup(ComparisonFilterLookup[dt.datetime]):
     year: ComparisonFilterLookup[int] | None = UNSET
     month: ComparisonFilterLookup[int] | None = UNSET
     day: ComparisonFilterLookup[int] | None = UNSET
@@ -178,23 +179,75 @@ class DatetimeFilterLookup(ComparisonFilterLookup[datetime.datetime]):
     hour: ComparisonFilterLookup[int] | None = UNSET
     minute: ComparisonFilterLookup[int] | None = UNSET
     second: ComparisonFilterLookup[int] | None = UNSET
-    date: ComparisonFilterLookup[datetime.date] | None = UNSET
-    time: ComparisonFilterLookup[datetime.time] | None = UNSET
+    date: ComparisonFilterLookup[dt.date] | None = UNSET
+    time: ComparisonFilterLookup[dt.time] | None = UNSET
 
     def __class_getitem__(cls, item: Any) -> type:
         _warn_concrete_lookup(cls)
         return cls
 
 
-type_filter_map = {
-    strawberry.ID: BaseFilterLookup,
+type_filter_map: dict[type, type] = {
+    strawberry.ID: BaseFilterLookup,  # type: ignore[dict-item]
     bool: BaseFilterLookup,
-    datetime.date: DateFilterLookup,
-    datetime.datetime: DatetimeFilterLookup,
-    datetime.time: TimeFilterLookup,
+    dt.date: DateFilterLookup,
+    dt.datetime: DatetimeFilterLookup,
+    dt.time: TimeFilterLookup,
     decimal.Decimal: ComparisonFilterLookup,
     float: ComparisonFilterLookup,
     int: ComparisonFilterLookup,
     str: StrFilterLookup,
     uuid.UUID: StrFilterLookup,
 }
+
+try:
+    from django.contrib.gis import geos
+except ImproperlyConfigured:
+    # If gdal is not available, skip.
+    GeometryFilterLookup = None  # type: ignore[assignment]
+else:
+    # Not based on BaseFilterLookup since the `in` lookup is not a spatial lookup
+    # and would compare the raw geometry values instead.
+    @strawberry.input
+    class GeometryFilterLookup:
+        exact: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially equal to the given geometry. {_SKIP_MSG}"
+        )
+        is_null: bool | None = filter_field(description=f"Assignment test. {_SKIP_MSG}")
+        contains: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially contains the given geometry. {_SKIP_MSG}"
+        )
+        disjoint: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially disjoint from the given geometry. {_SKIP_MSG}"
+        )
+        equals: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially equal to the given geometry. {_SKIP_MSG}"
+        )
+        intersects: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially intersects the given geometry. {_SKIP_MSG}"
+        )
+        overlaps: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially overlaps the given geometry. {_SKIP_MSG}"
+        )
+        touches: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially touches the given geometry. {_SKIP_MSG}"
+        )
+        within: geos.GEOSGeometry | None = filter_field(
+            description=f"Spatially within the given geometry. {_SKIP_MSG}"
+        )
+
+    type_filter_map.update(
+        dict.fromkeys(
+            (
+                geos.Point,
+                geos.LineString,
+                geos.LinearRing,
+                geos.Polygon,
+                geos.MultiPoint,
+                geos.MultiLineString,
+                geos.MultiPolygon,
+                geos.GEOSGeometry,
+            ),
+            GeometryFilterLookup,
+        )
+    )

@@ -274,6 +274,24 @@ class FruitFilter:
 > This also means that built in `exact` & `iExact` lookups cannot be used to filter for `None`
 > and `isNull` have to be used explicitly.
 >
+> #### required fields
+>
+> Custom filter methods are optional in the schema by default. Use
+> `strawberry_django.filter_field(required=True)` to make the field required, using the
+> type of the `value` parameter as is. A `value` annotated as optional (e.g. `str | None`)
+> stays optional.
+>
+> ```python
+> @strawberry_django.filter_type(models.Fruit)
+> class FruitFilter:
+>     @strawberry_django.filter_field(required=True)
+>     def search(self, value: str, prefix: str) -> Q:
+>         return Q(**{f"{prefix}name__icontains": value})
+> ```
+>
+> The field is then required wherever the filter type is used, including in its `AND`,
+> `OR` and `NOT` fields.
+>
 > #### value resolution
 >
 > - `value` parameter of type `relay.GlobalID` is resolved to its `node_id` attribute
@@ -450,7 +468,7 @@ class Query:
 
 ## Generic Lookup reference
 
-There is 7 already defined Generic Lookup `strawberry.input` classes importable from `strawberry_django`
+There is 8 already defined Generic Lookup `strawberry.input` classes importable from `strawberry_django`
 
 #### `BaseFilterLookup`
 
@@ -490,6 +508,34 @@ There is 7 already defined Generic Lookup `strawberry.input` classes importable 
 
 - inherits `DateFilterLookup` & `TimeFilterLookup`
 - used for timedate based fields
+
+#### `GeometryFilterLookup`
+
+- only available when [GeoDjango](https://docs.djangoproject.com/en/stable/ref/contrib/gis/) is installed (`None` otherwise)
+- contains `exact`, `isNull` and the spatial lookups `contains`, `disjoint`, `equals`, `intersects`, `overlaps`, `touches` & `within`
+- only includes spatial lookups supported by every GeoDjango backend (PostGIS, SpatiaLite, MySQL/MariaDB & Oracle)
+- used for geometry fields (`PointField`, `PolygonField`, `GeometryField`, etc.)
+
+```python title="types.py"
+@strawberry_django.filter_type(models.Place, lookups=True)
+class PlaceFilter:
+    location: auto
+```
+
+```graphql
+query {
+  places(
+    filters: { location: { within: "POLYGON((0 0, 0 10, 10 10, 10 0, 0 0))" } }
+  ) {
+    id
+  }
+}
+```
+
+Geometries can be passed in any format accepted by
+[`GEOSGeometry`](https://docs.djangoproject.com/en/stable/ref/contrib/gis/geos/#django.contrib.gis.geos.GEOSGeometry),
+such as WKT, EWKT, HEXEWKB or GeoJSON (as a string or an object).
+See the [GeoDjango integration](../integrations/geodjango.md) for more details.
 
 ## Legacy filtering
 

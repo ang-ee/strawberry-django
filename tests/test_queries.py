@@ -134,9 +134,8 @@ async def test_required_pk_single(query, users):
     assert bool(result.errors)
     assert len(result.errors) == 1
     assert isinstance(result.errors[0], GraphQLError)
-    assert (
-        result.errors[0].message == "Field 'user' argument 'pk' of type 'ID!' is "
-        "required, but it was not provided."
+    assert result.errors[0].message == (
+        "Argument 'Query.user(pk:)' of type 'ID!' is required, but it was not provided."
     )
 
 
@@ -155,9 +154,8 @@ async def test_required_id_as_pk_single(query_id_as_pk, users):
     assert bool(result.errors)
     assert len(result.errors) == 1
     assert isinstance(result.errors[0], GraphQLError)
-    assert (
-        result.errors[0].message == "Field 'user' argument 'id' of type 'ID!' is "
-        "required, but it was not provided."
+    assert result.errors[0].message == (
+        "Argument 'Query.user(id:)' of type 'ID!' is required, but it was not provided."
     )
 
 

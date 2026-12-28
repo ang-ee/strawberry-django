@@ -4,6 +4,7 @@ import contextlib
 import contextvars
 import copy
 import dataclasses
+import inspect
 import itertools
 from collections.abc import Callable
 from typing import (
@@ -33,6 +34,12 @@ from graphql import (
     GraphQLWrappingType,
     get_argument_values,
 )
+from graphql.execution.collect_fields import (
+    FieldDetails,
+    FragmentDetails,
+    collect_subfields,
+)
+from graphql.execution.values import VariableValues
 from graphql.language.ast import OperationType
 from graphql.type.definition import GraphQLResolveInfo, get_named_type
 from strawberry import UNSET, relay
@@ -40,9 +47,9 @@ from strawberry.extensions import SchemaExtension
 from strawberry.relay.utils import SliceMetadata
 from strawberry.schema.schema import Schema
 from strawberry.schema.schema_converter import get_arguments
-from strawberry.types import get_object_definition, has_object_definition
-from strawberry.types.base import StrawberryContainer
+from strawberry.types import get_object_definition
 from strawberry.types.info import Info
+from strawberry.types.nodes import get_variable_values
 from strawberry.types.object_type import StrawberryObjectDefinition
 from typing_extensions import assert_never, assert_type
 
@@ -50,10 +57,10 @@ from strawberry_django.fields.types import resolve_model_field_name
 from strawberry_django.pagination import OffsetPaginated, apply_window_pagination
 from strawberry_django.queryset import get_queryset_config, run_type_get_queryset
 from strawberry_django.relay.list_connection import DjangoListConnection
+from strawberry_django.relay.utils import resolve_edge_class
 from strawberry_django.resolvers import django_fetch
 
 from .descriptors import ModelProperty
-from .utils.gql_compat import get_sub_field_selections
 from .utils.inspect import (
     PrefetchInspector,
     get_model_field,
@@ -81,7 +88,6 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from django.contrib.contenttypes.fields import GenericRelation
-    from strawberry.relay import Edge
     from strawberry.types.execution import ExecutionContext
     from strawberry.types.field import StrawberryField
     from strawberry.utils.await_maybe import AwaitableOrValue
@@ -246,7 +252,7 @@ class OptimizerStore:
         for p in self.prefetch_related:
             if isinstance(p, Callable):
                 assert_type(p, PrefetchCallable)
-                p = p(info)  # ruff: ignore[redefined-loop-name]
+                p = p(info)  # ruff: ignore[redefined-for-or-with-target]
 
             if isinstance(p, str):
                 prefetch_related.append(f"{prefix}{LOOKUP_SEP}{p}")
@@ -262,7 +268,7 @@ class OptimizerStore:
         for k, v in self.annotate.items():
             if isinstance(v, Callable):
                 assert_type(v, AnnotateCallable)
-                v = v(info)  # ruff: ignore[redefined-loop-name]
+                v = v(info)  # ruff: ignore[redefined-for-or-with-target]
             annotate[f"{prefix}{LOOKUP_SEP}{k}"] = v
 
         return self.__class__(
@@ -304,7 +310,14 @@ class OptimizerStore:
             config=config,
         )
 
-        return qs  # ruff: ignore[unnecessary-assign]
+        if is_inheritance_qs(qs) and getattr(qs, "subclasses", None):
+            # model-utils copies only names in _annotated to downcast objects.
+            # Its annotate() replaces that list, dropping earlier annotations.
+            qs._annotated = list(  # pyright: ignore[reportAttributeAccessIssue]
+                qs.query.annotation_select  # pyright: ignore[reportAttributeAccessIssue]
+            )
+
+        return qs
 
     def _apply_prefetch_related(
         self,
@@ -335,7 +348,7 @@ class OptimizerStore:
 
             if isinstance(p, Callable):
                 assert_type(p, PrefetchCallable)
-                p = p(strawberry_info)  # ruff: ignore[redefined-loop-name]
+                p = p(strawberry_info)  # ruff: ignore[redefined-for-or-with-target]
 
             path = p.prefetch_to
             existing = to_prefetch.get(path)
@@ -433,7 +446,7 @@ class OptimizerStore:
         self,
         qs: QuerySet[_M],
         *,
-        info: GraphQLResolveInfo,
+        info: GraphQLResolveInfo | None,
         config: OptimizerConfig,
     ) -> tuple[QuerySet[_M], set[str]]:
         only_set = set(self.only)
@@ -469,7 +482,9 @@ class OptimizerStore:
                 if select_related in only_set:
                     continue
 
-                if not any(only.startswith(select_related) for only in only_set):
+                if not any(
+                    _is_relation_path_covered(only, select_related) for only in only_set
+                ):
                     extra_only_set.add(select_related)
 
         return qs, extra_only_set
@@ -505,10 +520,19 @@ class OptimizerStore:
         for k, v in self.annotate.items():
             if isinstance(v, Callable):
                 assert_type(v, AnnotateCallable)
-                v = v(strawberry_info)  # ruff: ignore[redefined-loop-name]
+                v = v(strawberry_info)  # ruff: ignore[redefined-for-or-with-target]
             to_annotate[k] = v
 
         return qs.annotate(**to_annotate)
+
+
+def _is_relation_path_covered(candidate: str, target: str) -> bool:
+    """Whether `candidate` is `target` itself or a `LOOKUP_SEP`-bounded descendant of it.
+
+    A plain `candidate.startswith(target)` is wrong: e.g. "empresa_comercial"
+    starts with "empresa" even though they're unrelated sibling fields.
+    """
+    return candidate == target or candidate.startswith(f"{target}{LOOKUP_SEP}")
 
 
 def _create_strawberry_info(raw_info: GraphQLResolveInfo) -> Info:
@@ -612,7 +636,7 @@ def _optimize_prefetch_queryset(
         kwargs=get_argument_values(
             parent_type.fields[field_name],
             field_node,
-            info.variable_values,
+            VariableValues(sources={}, coerced=get_variable_values(info)),
         ),
         config=strawberry_schema.config,
         scalar_registry=strawberry_schema.schema_converter.scalar_registry,
@@ -649,11 +673,7 @@ def _optimize_prefetch_queryset(
                 connection_type is relay.ListConnection
                 or connection_type is DjangoListConnection
             ):
-                field_def_ = connection_type_def.get_field("edges")
-                assert field_def_
-                field_ = field_def_.resolve_type(type_definition=connection_type_def)
-                field_ = unwrap_type(field_)
-                edge_class = cast("Edge", field_)
+                edge_class = resolve_edge_class(connection_extension.connection_type)
 
                 slice_metadata = SliceMetadata.from_arguments(
                     Info(_raw_info=info, _field=field),
@@ -710,7 +730,18 @@ def _get_selections(
     info: GraphQLResolveInfo,
     parent_type: GraphQLObjectType | GraphQLInterfaceType,
 ) -> dict[str, list[FieldNode]]:
-    return get_sub_field_selections(info, parent_type)
+    collected = collect_subfields(
+        info.schema,
+        {name: FragmentDetails(fragment) for name, fragment in info.fragments.items()},
+        VariableValues(sources={}, coerced=get_variable_values(info)),
+        info.operation,
+        cast("GraphQLObjectType", parent_type),
+        [FieldDetails(node=fn, defer_usage=None) for fn in info.field_nodes],
+    )
+    return {
+        key: [fd.node for fd in field_details]
+        for key, field_details in collected.grouped_field_set.items()
+    }
 
 
 def _get_field_arguments(node: FieldNode) -> tuple:
@@ -724,19 +755,12 @@ def _generate_selection_resolve_info(
     parent_type: GraphQLObjectType | GraphQLInterfaceType,
 ):
     field_node = field_nodes[0]
-    return GraphQLResolveInfo(
+    return info._replace(
         field_name=field_node.name.value,
         field_nodes=field_nodes,
         return_type=return_type,
         parent_type=cast("GraphQLObjectType", parent_type),
         path=info.path.add_key(0).add_key(field_node.name.value, parent_type.name),
-        schema=info.schema,
-        fragments=info.fragments,
-        root_value=info.root_value,
-        operation=info.operation,
-        variable_values=info.variable_values,
-        context=info.context,
-        is_awaitable=info.is_awaitable,
     )
 
 
@@ -1078,11 +1102,10 @@ def _store_declares_select_related(
     if not field_store:
         return False
 
-    for sr in field_store.select_related:
-        if sr == relation_name or sr.startswith(f"{relation_name}{LOOKUP_SEP}"):
-            return True
-
-    return False
+    return any(
+        _is_relation_path_covered(sr, relation_name)
+        for sr in field_store.select_related
+    )
 
 
 def _get_hints_from_django_field(
@@ -1223,7 +1246,10 @@ def _get_hints_from_django_field(
         store = OptimizerStore.with_hints(only=[path])
         if relation_prefix:
             relation_path = f"{lookup_prefix}{relation_prefix}"
-            if not any(sr.startswith(relation_path) for sr in store.select_related):
+            if not any(
+                _is_relation_path_covered(sr, relation_path)
+                for sr in store.select_related
+            ):
                 store.select_related.append(relation_path)
 
     return store
@@ -1488,34 +1514,14 @@ def _get_model_hints_from_connection(
         if edge.name.value != "edges":
             continue
 
-        e_field = object_definition.get_field("edges")
+        # Read the edge type from the connection's own GraphQL type: a node can have
+        # several edge types (e.g. `NodeEdge` and `NodeCursorEdge`), so its name can't be guessed.
+        e_field = parent_type.fields.get("edges")
         if e_field is None:
             break
 
-        e_definition = e_field.type
-        while isinstance(e_definition, StrawberryContainer):
-            e_definition = e_definition.of_type
-        if has_object_definition(e_definition):
-            e_definition = get_object_definition(e_definition, strict=True)
-        assert isinstance(e_definition, StrawberryObjectDefinition)
-
-        # Get the GraphQL definition first, then look it up in the schema
-        # to ensure we get the properly specialized/registered type
-        e_gql_definition = _get_gql_definition(
-            schema,
-            e_definition,
-        )
+        e_gql_definition = get_named_type(e_field.type)
         assert isinstance(e_gql_definition, (GraphQLObjectType, GraphQLInterfaceType))
-
-        # For generic Edge types, we need to get the actual specialized type from the GraphQL schema
-        # Otherwise fragments defined on the concrete Edge type (e.g. UserTypeEdge) won't match
-        edge_type_name = f"{n_definition.name}Edge"
-        if edge_type_name in schema.schema_converter.type_map:
-            specialized_edge = schema.schema_converter.type_map[edge_type_name]
-            if hasattr(specialized_edge, "implementation"):
-                specialized_edge = specialized_edge.implementation
-            if isinstance(specialized_edge, (GraphQLObjectType, GraphQLInterfaceType)):
-                e_gql_definition = specialized_edge
 
         e_info = _generate_selection_resolve_info(
             info,
@@ -1679,31 +1685,37 @@ def optimize(
     if strawberry_type is None:
         return qs
 
+    from strawberry_django.permissions import reset_perm_context
+
     inheritance_qs = is_inheritance_qs(qs)
     subclasses = set() if inheritance_qs else None
 
-    for inner_object_definition in get_possible_concrete_types(
-        qs.model, schema, strawberry_type
-    ):
-        parent_type = _get_gql_definition(schema, inner_object_definition)
-        new_store = _get_model_hints(
-            qs.model,
-            schema,
-            inner_object_definition,
-            parent_type=parent_type,
-            info=info,
-            config=config,
-            subclass_collection=subclasses,
-        )
-        if new_store is not None:
-            store |= new_store
+    # Isolate perm_context so a parent field's HasRetvalPerm checkers cannot leak
+    # into nested relation prefetch querysets (which target different models/apps)
+    # or prematurely mark the parent perm_context as safe.
+    with reset_perm_context():
+        for inner_object_definition in get_possible_concrete_types(
+            qs.model, schema, strawberry_type
+        ):
+            parent_type = _get_gql_definition(schema, inner_object_definition)
+            new_store = _get_model_hints(
+                qs.model,
+                schema,
+                inner_object_definition,
+                parent_type=parent_type,
+                info=info,
+                config=config,
+                subclass_collection=subclasses,
+            )
+            if new_store is not None:
+                store |= new_store
 
-    if store:
-        if inheritance_qs and subclasses:
-            qs = qs.select_subclasses(*subclasses)
-        qs = store.apply(qs, info=info, config=config)
-        qs_config = get_queryset_config(qs)
-        qs_config.optimized = True
+        if store:
+            if inheritance_qs and subclasses:
+                qs = qs.select_subclasses(*subclasses)
+            qs = store.apply(qs, info=info, config=config)
+            qs_config = get_queryset_config(qs)
+            qs_config.optimized = True
 
     return qs
 
@@ -1805,7 +1817,11 @@ class DjangoOptimizerExtension(SchemaExtension):
         *args,
         **kwargs,
     ) -> AwaitableOrValue[Any]:
-        ret = next_(root, info, *args, **kwargs)
+        if info.operation.operation == OperationType.SUBSCRIPTION:
+            ret = self._resolve_subscription_field(next_, root, info, *args, **kwargs)
+        else:
+            ret = next_(root, info, *args, **kwargs)
+
         if not self.enabled.get():
             return ret
 
@@ -1826,6 +1842,34 @@ class DjangoOptimizerExtension(SchemaExtension):
             ret = django_fetch(optimize(qs=ret, info=info, config=config))
 
         return ret
+
+    def _resolve_subscription_field(
+        self,
+        next_: Callable,
+        root: Any,
+        info: GraphQLResolveInfo,
+        *args,
+        **kwargs,
+    ) -> AwaitableOrValue[Any]:
+        # `on_execute` only wraps the setup of a subscription, not the execution of
+        # its events, so the optimizer needs to be made available for each field.
+        token = optimizer.set(self)
+        try:
+            ret = next_(root, info, *args, **kwargs)
+        finally:
+            optimizer.reset(token)
+
+        if not inspect.isawaitable(ret):
+            return ret
+
+        async def resolve_awaitable():
+            token = optimizer.set(self)
+            try:
+                return await ret
+            finally:
+                optimizer.reset(token)
+
+        return resolve_awaitable()
 
     @classmethod
     @contextlib.contextmanager
